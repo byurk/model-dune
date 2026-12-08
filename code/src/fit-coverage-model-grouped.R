@@ -115,9 +115,15 @@ nested <- function(label, preds, unit, Y = Yp, reps = OUT_REP) {
            se_dead = p[, 1, 2], se_grass = p[, 2, 2], se_sand = p[, 3, 2],
            base_dead = base[, 1], base_grass = base[, 2], base_sand = base[, 3])
   }, mc.cores = CORES)
+  # A failed fold must stop the run: dropping it could flatter the score (review, 2026-12-08).
   bad <- !map_lgl(res, is_tibble)
-  if (any(bad)) { cat(label, ":", sum(bad), "outer folds failed:\n"); print(unique(map_chr(res[bad], ~ as.character(.x)[1]))) }
-  bind_rows(res[!bad])
+  if (any(bad)) stop(label, ": ", sum(bad), " outer folds failed: ", paste(unique(map_chr(res[bad], ~ as.character(.x)[1])), collapse = "; "))
+  out <- bind_rows(res)
+  stopifnot(all(count(out, rep, row)$n == 1), all(count(out, rep)$n == nrow(raw)))   # one prediction per row per repeat
+  stopifnot(all(map_lgl(seq_len(nrow(todo)), function(i) {                           # held-out groups never in training
+    te <- jobs$row[jobs$rep == todo$rep[i] & jobs$fold == todo$fold[i]]
+    length(intersect(g[te], g[-te])) == 0 })))
+  out
 }
 
 # ---------------------------------------------------------------- check on how glmnet treats counts
