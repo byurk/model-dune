@@ -51,7 +51,9 @@ clus <- tibble(quadrat = as.integer(rownames(xy)), cluster = cutree(hc, k = 10),
 gap <- sort(hc$height, decreasing = TRUE)
 cat(sprintf("spatial blocks: quadrats per block %s; smallest gap between blocks %.1f m, largest link within %.1f m\n",
             paste(table(clus$cluster), collapse = " "), gap[9], gap[10]))
+stopifnot(!anyDuplicated(clus$quadrat), setequal(clus$quadrat, raw$quadrat), !anyDuplicated(raw$quadrant_key))
 raw <- raw %>% left_join(clus, by = "quadrat")
+stopifnot(nrow(raw) == 200, !anyNA(raw$cluster), n_distinct(raw$cluster) == 10)
 write_csv(clus, "outputs/coverage_model_grouped/quadrat_clusters.csv")
 
 Yc <- as.matrix(raw[, resp]); Yp <- Yc / rowSums(Yc)       # counts, and proportions (rows sum to 1)
@@ -74,7 +76,8 @@ group_folds <- function(g, k) { u <- unique(g); k <- min(k, length(u))
   f <- sample(rep_len(seq_len(k), length(u))); f[match(g, u)] }
 
 # Choose lambda on a training set by repeated grouped CV. Returns the path, the CV curve and
-# the two candidate choices.
+# the two candidate choices. `se` is the fold-to-fold standard error, used only as the tolerance
+# for the simpler one-SE choice; it is not an uncertainty interval for map error.
 tune <- function(X, Y, Yobs, g, k = K, reps = IN_REP) {
   full <- fit_path(X, Y); lam <- full$g$lambda               # glmnet's own path on all training rows
   curves <- map(seq_len(reps), function(r) {
@@ -83,7 +86,10 @@ tune <- function(X, Y, Yobs, g, k = K, reps = IN_REP) {
       f <- fit_path(X[fold != j, , drop = FALSE], Y[fold != j, , drop = FALSE], lambda = lam)
       colMeans(sqdist(Yobs[fold == j, , drop = FALSE], pred_path(f, X[fold == j, , drop = FALSE], lam)))
     })
-    tibble(mean = rowMeans(m), se = apply(m, 1, sd) / sqrt(ncol(m)))
+    # Folds can differ in size (45 quadrats in 10 folds gives fours and fives), so weight each
+    # fold's error by its rows: every quarter-quadrat then counts equally (review, 2026-12-08).
+    w <- as.numeric(table(fold)) / length(fold)
+    tibble(mean = as.numeric(m %*% w), se = apply(m, 1, sd) / sqrt(ncol(m)))
   })
   cv <- tibble(lambda = lam, mse = rowMeans(sapply(curves, `[[`, "mean")),
                se = rowMeans(sapply(curves, `[[`, "se")))
