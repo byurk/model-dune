@@ -89,10 +89,10 @@ png(file.path(out, "final_mask.png"), width = 1500, height = 1300, res = 150)
 par(mfrow = c(1, 2), mar = c(1, 1, 2.5, 1))
 cols <- c("#f2efe6", "#3b6ea5", "#1b5e20", "#66a61e", "#00bcd4", "#8e44ad")
 ra <- aggregate(r, 4, fun = "modal", na.rm = TRUE)
-plot(ra, col = cols, type = "classes", levels = sub("^\\d ", "", labs), axes = FALSE, main = "Why each cell is masked",
-     plg = list(x = "bottomleft", cex = 0.55, bg = "white"))
+plot(ra, col = cols, type = "classes", axes = FALSE, main = "Why each cell is masked", legend = FALSE, mar = c(6, 1, 2.5, 4))
+legend("bottom", legend = sub("^\\d ", "", labs), fill = cols, cex = 0.6, ncol = 2, bty = "n", xpd = NA, inset = -0.14)
 live <- setValues(tmpl, { z <- rep(NA_real_, ncell(tmpl)); z[has] <- ifelse(d$reason == 0, d$live_g, NA); z })
 plot(aggregate(live, 4, fun = "mean", na.rm = TRUE), col = hcl.colors(50, "YlGn", rev = TRUE), range = c(0, 1), axes = FALSE,
-     main = "Live vegetation inside the mask", plg = list(cex = 0.7))
+     main = "Live vegetation inside the mask", plg = list(cex = 0.7), mar = c(6, 1, 2.5, 4))
 dev.off()
 cat("done\n")
