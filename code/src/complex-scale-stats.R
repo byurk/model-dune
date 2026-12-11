@@ -20,7 +20,8 @@
 # the easting of the westernmost study-area cell in the same map row (an east-west distance, not a
 # true distance perpendicular to the shore; the shore runs close to north-south here).
 #
-# Zoom windows (100 m) are chosen by rule from the map itself, not by hand: most sand (>= 90% of the window kept),
+# Zoom windows (100 m) are chosen by rule from the map itself, not by hand: most sand (>= 90% of the window kept;
+# no 100 m window of open sand lies wholly inside the study area, so this one is sparse cover on sand),
 # most live and most evenly mixed (>= 97% kept), and a window across the masked woodland edge.
 # True colour = ortho bands 3, 2, 1 (as in grass-mask/review/README.md), averaged to 0.22 m.
 #
@@ -40,7 +41,7 @@ DEM_AGG <- 9                     # 9 x 10.97 cm = 0.987 m
 BAND_M <- 25; WIN_M <- 100
 classes <- c("dead", "live", "sand")
 titles  <- c(live = "Live vegetation", dead = "Dead vegetation", sand = "Sand")   # panel order
-line_col <- c(live = "#009E73", dead = "#D55E00", sand = "#0072B2")   # Okabe-Ito, same order   # Okabe-Ito
+line_col <- c(live = "#009E73", dead = "#D55E00", sand = "#0072B2")   # Okabe-Ito, same order
 pal <- hcl.colors(100, "viridis")
 GREY <- "grey85"
 
@@ -67,13 +68,17 @@ site <- bind_rows(
 cat("\n== Site cover inside the study area ==\n"); print(as.data.frame(site), digits = 4)
 write_csv(site, file.path(out, "site_cover.csv"))
 
-# self-check against numbers already reported from build-final-mask.R
+# self-check against the table build-final-mask.R wrote for the same mask (no numbers typed in here,
+# so the check still holds after the mask is rebuilt)
 share_oor <- mean(d$n_out >= 1)
+fm <- read_csv("outputs/cover_map/final_mask/cover_by_mask_reason.csv", show_col_types = FALSE) %>% filter(reason == "0 kept")
+stopifnot(nrow(fm) == 1)
 chk <- tibble(quantity = c("kept area m2", paste("alternative", classes), paste("original", classes), "share with >=1 predictor out of range"),
-              expected = c(314702, 0.491, 0.291, 0.218, 0.494, 0.287, 0.220, 0.120),
+              expected = c(fm$area_m2, fm$dead_grouped, fm$live_grouped, fm$sand_grouped,
+                           fm$dead_original, fm$live_original, fm$sand_original, fm$share_out_of_range),
               got = c(area_m2, site$mean_proportion[1:6], share_oor)) %>%
-  mutate(match = ifelse(row_number() == 1, abs(got - expected) < 1, round(got, 3) == expected))
-cat("\n== Self-check ==\n"); print(as.data.frame(chk), digits = 6)
+  mutate(match = abs(got - expected) < 1e-6 * pmax(1, abs(expected)))
+cat("\n== Self-check against build-final-mask.R ==\n"); print(as.data.frame(chk), digits = 6)
 stopifnot(all(chk$match))
 
 # ---- distribution of per-cell cover -------------------------------------------------------------
@@ -206,7 +211,7 @@ pick <- function(w, taken) {
 }
 taken <- tibble()
 rules <- list(
-  "open sand"      = function(w) arrange(filter(w, has > .99, kept >= .9), desc(sand)),
+  "sparse cover on sand" = function(w) arrange(filter(w, has > .99, kept >= .9), desc(sand)),
   "dense grass"    = function(w) arrange(filter(w, has > .99, kept >= .97), desc(live)),
   "mixed"          = function(w) arrange(filter(w, has > .99, kept >= .97), desc(pmin(dead, live, sand))),
   "masked edge"    = function(w) arrange(filter(w, has > .99, kept > .4, kept < .7), desc(wood)))
