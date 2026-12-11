@@ -1,0 +1,98 @@
+# Build the study-area mask on the cover-map grid from the hand mask, Brian's verdicts and the
+# lidar height rule, and report site-wide cover inside it for both coverage models.
+#
+# A map cell is masked (left out of the analysis) if its centre is
+#   1  inside the hand mask                                  (grass-mask/review/hand_mask_utm.gpkg)
+#   2  inside the big woodland candidate, unless a review patch piece there has verdict "grass"
+#   3  inside a small woodland candidate piece whose verdict is not "grass"
+#   4  inside a water candidate whose verdict is not "grass"
+#   5  under lidar canopy 3 m or taller, with the grid's 3 x 3 maximum filter undone
+# The code written to final_mask_reason.tif is the first rule that applies; 0 means kept.
+# A piece with a blank verdict counts as not grass, so it is masked.
+#
+# Inputs: outputs/cover_map/{n_out_of_range,cover_original,cover_grouped}.tif  (build-cover-map.R,
+#         compare-range-mask.R) and a clone of the grass-mask repo (GRASS_MASK, default ../grass-mask).
+# Outputs (new files): outputs/cover_map/final_mask_reason.tif + .json,
+#                      outputs/cover_map/final_mask/*.csv, final_mask.png
+# Run from the project root on euler:  /opt/R/4.3.2/bin/Rscript code/src/build-final-mask.R
+suppressPackageStartupMessages({library(terra); library(dplyr); library(readr); library(jsonlite)})
+gm  <- Sys.getenv("GRASS_MASK", "../grass-mask")
+rev <- file.path(gm, "review")
+out <- "outputs/cover_map/final_mask"; dir.create(out, showWarnings = FALSE, recursive = TRUE)
+HEIGHT_M <- 3
+
+norm <- function(x) { x <- tolower(trimws(x)); ifelse(is.na(x) | x == "", "(blank)", x) }
+hand  <- vect(file.path(rev, "hand_mask_utm.gpkg"))
+big   <- vect(file.path(rev, "woodland_big_candidate.gpkg"))
+patch <- vect(file.path(rev, "review_patches.gpkg"));            patch$v <- norm(patch$verdict)
+small <- vect(file.path(rev, "woodland_small_candidates.gpkg")); small$v <- norm(small$verdict)
+water <- vect(file.path(rev, "water_candidates.gpkg"));          water$v <- norm(water$verdict)
+ok <- c("grass", "woodland", "wetland", "water", "other", "unsure", "(blank)")
+stopifnot(all(patch$v %in% ok), all(small$v %in% ok), all(water$v %in% ok),
+          all(is.valid(patch)), all(is.valid(small)), all(is.valid(water)), nrow(big) == 1)
+verdicts <- bind_rows(
+  tibble(layer = "review_patches", verdict = patch$v, m2 = expanse(patch)),
+  tibble(layer = "woodland_small", verdict = small$v, m2 = expanse(small)),
+  tibble(layer = "water_candidates", verdict = water$v, m2 = expanse(water))) %>%
+  group_by(layer, verdict) %>% summarise(pieces = n(), area_m2 = sum(m2), .groups = "drop")
+print(as.data.frame(verdicts)); write_csv(verdicts, file.path(out, "verdict_areas.csv"))
+
+tmpl <- rast("outputs/cover_map/n_out_of_range.tif")
+n_out <- values(tmpl)[, 1]; has <- !is.na(n_out); cell <- prod(res(tmpl))
+inside <- function(x) if (nrow(x) == 0) rep(FALSE, ncell(tmpl)) else !is.na(values(rasterize(x, tmpl, field = 1))[, 1])
+in_hand  <- inside(hand)
+in_big   <- inside(big) & !inside(patch[patch$v == "grass", ])
+in_small <- inside(small[small$v != "grass", ])
+in_water <- inside(water[water$v != "grass", ])
+chm <- rast(file.path(rev, "lidar_canopy_height_2m.tif"))
+chm_e <- focal(chm, 3, min, na.rm = TRUE)                  # 3 x 3 minimum undoes the 3 x 3 maximum filter
+h <- values(resample(chm_e, tmpl, method = "near"))[, 1]
+stopifnot(!anyNA(h[has]))
+tall <- h >= HEIGHT_M
+
+reason <- ifelse(in_hand, 1L, ifelse(in_big, 2L, ifelse(in_small, 3L, ifelse(in_water, 4L, ifelse(tall, 5L, 0L)))))
+reason[!has] <- NA
+r <- setValues(tmpl, reason); names(r) <- "mask_reason"
+writeRaster(r, "outputs/cover_map/final_mask_reason.tif", overwrite = TRUE, datatype = "INT1U", NAflag = 255,
+            gdal = c("COMPRESS=DEFLATE"))
+
+labs <- c("0 kept", "1 hand mask", "2 big woodland candidate (not grass)", "3 small woodland candidate (not grass)",
+          "4 water candidate (not grass)", "5 lidar canopy 3 m or taller")
+cg <- values(rast("outputs/cover_map/cover_grouped.tif")); co <- values(rast("outputs/cover_map/cover_original.tif"))
+d <- tibble(reason, n_out, dead_g = cg[, 1], live_g = cg[, 2], sand_g = cg[, 3],
+            dead_o = co[, 1], live_o = co[, 2], sand_o = co[, 3])[has, ]
+by_reason <- d %>% group_by(reason) %>%
+  summarise(area_m2 = n() * cell, dead_grouped = mean(dead_g), live_grouped = mean(live_g), sand_grouped = mean(sand_g),
+            dead_original = mean(dead_o), live_original = mean(live_o), sand_original = mean(sand_o),
+            share_out_of_range = mean(n_out >= 1), .groups = "drop") %>%
+  mutate(reason = labs[reason + 1])
+print(as.data.frame(by_reason), digits = 3); write_csv(by_reason, file.path(out, "cover_by_mask_reason.csv"))
+cat(sprintf("mapped area %.0f m2; kept %.0f m2 (%.1f%%)\n", nrow(d) * cell, sum(d$reason == 0) * cell, 100 * mean(d$reason == 0)))
+
+# no training quadrat should sit in the mask
+ctr <- vect("raw_data/drone_sitched/coord_layer.shp"); ctr <- ctr[ctr$corner == "c", ]
+q <- extract(r, project(ctr, crs(r)), ID = FALSE)[, 1]
+cat("quadrat centres by mask reason:\n"); print(table(labs[q + 1], useNA = "ifany"))
+write_csv(tibble(quadrat = ctr$id, mask_reason = q), file.path(out, "quadrat_centres.csv"))
+
+sha <- function(dir) tryCatch(system2("git", c("-C", dir, "rev-parse", "HEAD"), stdout = TRUE), error = function(e) NA)
+dirty <- function(dir) length(system2("git", c("-C", dir, "status", "--porcelain", "--untracked-files=no"), stdout = TRUE)) > 0
+write_json(list(output = "outputs/cover_map/final_mask_reason.tif", codes = labs, height_rule_m = HEIGHT_M,
+                height_source = "grass-mask/review/lidar_canopy_height_2m.tif, 3x3 minimum applied, nearest-cell resampling",
+                rule = "cell centre; first rule that applies; blank verdict counts as not grass",
+                grass_mask_commit = sha(gm), grass_mask_uncommitted = dirty(gm),
+                model_dune_commit = sha("."), model_dune_uncommitted = dirty("."),
+                kept_m2 = sum(d$reason == 0) * cell, date = format(Sys.time()), host = Sys.info()[["nodename"]]),
+           "outputs/cover_map/final_mask_reason.json", auto_unbox = TRUE, pretty = TRUE)
+
+png(file.path(out, "final_mask.png"), width = 1500, height = 1300, res = 150)
+par(mfrow = c(1, 2), mar = c(1, 1, 2.5, 1))
+cols <- c("#f2efe6", "#3b6ea5", "#1b5e20", "#66a61e", "#00bcd4", "#8e44ad")
+ra <- aggregate(r, 4, fun = "modal", na.rm = TRUE)
+plot(ra, col = cols, type = "classes", levels = sub("^\\d ", "", labs), axes = FALSE, main = "Why each cell is masked",
+     plg = list(x = "bottomleft", cex = 0.55, bg = "white"))
+live <- setValues(tmpl, { z <- rep(NA_real_, ncell(tmpl)); z[has] <- ifelse(d$reason == 0, d$live_g, NA); z })
+plot(aggregate(live, 4, fun = "mean", na.rm = TRUE), col = hcl.colors(50, "YlGn", rev = TRUE), range = c(0, 1), axes = FALSE,
+     main = "Live vegetation inside the mask", plg = list(cex = 0.7))
+dev.off()
+cat("done\n")
