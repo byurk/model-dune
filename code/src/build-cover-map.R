@@ -22,9 +22,19 @@
 #               MODE=tile TILE=c0,r0,nc,nr ...   (window in output cells, 0-based; default 1230,2270,60,60)
 #   full map:   MODE=full nohup /opt/R/4.3.2/bin/Rscript code/src/build-cover-map.R > /tmp/cover_map_full.log 2>&1 &
 # Other settings (environment): CORES (default 6, never more than 6), MIN_VALID (18), CHUNK_ROWS
-# (output rows per work unit, 30), OUT_DIR (outputs/cover_map), FORCE=1 to rebuild final rasters.
-# Restartable: each work unit is written to OUT_DIR/<run>/chunks/ by an atomic rename and is skipped
+# (output rows per work unit, 30), OUT_DIR (outputs/cover_map), FORCE=1 to rebuild everything
+# (chunks included).
+# Restartable: each work unit is written to OUT_DIR/<run>/chunks/ by an atomic rename and is reused
 # on a rerun; the final rasters are assembled from the chunks.
+# Chunk invalidation (2026-12-13, after review). Chunks are reused only if chunks/params.json
+# matches the current run on all of: settings, chunk geometry (CHUNK_ROWS and the window), the
+# source raster's identity (path, size, md5 of the whole file, grid) and an md5 of the predictor
+# code (the deparsed functions compute_cell_predictors, summarise_columns, block_to_cells,
+# add_hsv, add_ndvi, the constants FILL_VALUE / PRED_*, and the terra version). Otherwise the run
+# stops, or with FORCE=1 deletes the chunks and assembled rasters and rebuilds them. Chunk file
+# names carry the params md5, each reused chunk's extent, size and band names are checked, every
+# rename is checked, and the assembled rasters are rebuilt whenever a chunk was (re)made or differs
+# from the md5s recorded at assembly; the cover maps likewise when the predictors or model changed.
 
 # ---- keep BLAS / OpenMP / GDAL single-threaded (euler's OpenBLAS would otherwise use every core)
 if (Sys.getenv("OPENBLAS_NUM_THREADS") == "") {
@@ -37,6 +47,7 @@ if (Sys.getenv("OPENBLAS_NUM_THREADS") == "") {
 suppressPackageStartupMessages({
   library(terra); library(glmnet); library(recipes); library(jsonlite); library(parallel)
 })
+md5_text <- function(x) digest::digest(paste(x, collapse = "\n"), algo = "md5", serialize = FALSE)
 source("code/src/spatial-utils.R")           # add_hsv(), add_ndvi(): the training set's own definitions
 source("code/src/cover-map-utils.R")
 
@@ -69,6 +80,16 @@ ortho_info <- list(path = ORTHO_PATH, real_path = normalizePath(ORTHO_PATH), byt
                    extent = as.vector(ext(ortho)), nodata_flag_in_file = "none", fill_value_treated_as_missing = FILL_VALUE)
 say("ortho %s: %d x %d px, %d bands, res %.7f m, EPSG:%s", ortho_info$real_path, nrow(ortho), ncol(ortho),
     nlyr(ortho), rx, ortho_info$crs)
+ortho_info$md5 <- unname(tools::md5sum(ORTHO_PATH))          # about 20 s for the 3.9 GB file
+say("ortho md5 %s", ortho_info$md5)
+
+# identity of the code that computes the 20 predictors (comments and layout do not count)
+dp <- function(f) deparse(get(f), control = c("keepNA", "keepInteger", "niceNames", "showAttributes"))
+PRED_FUNS <- c("compute_cell_predictors", "summarise_columns", "block_to_cells", "add_hsv", "add_ndvi")
+predictor_code_md5 <- md5_text(c(unlist(lapply(PRED_FUNS, function(f) c(f, dp(f)))),
+                                 deparse(list(FILL_VALUE, PRED_VARS, PRED_STATS, PRED_NAMES)),
+                                 paste("terra", packageVersion("terra"))))
+say("predictor code md5 %s", predictor_code_md5)
 
 # ---- window in output cells (0-based)
 if (MODE == "full") {
@@ -97,19 +118,63 @@ if (file.exists(lock)) {
 }
 writeLines(as.character(Sys.getpid()), lock)          # removed at the end; a stale lock (dead pid) is ignored
 
-params <- list(fact = FACT, min_valid = MIN_VALID, window = as.list(win), ortho = ortho_info$real_path,
-               ortho_bytes = ortho_info$bytes)
+pred_file  <- file.path(run_dir, "predictors_6x.tif")
+count_file <- file.path(run_dir, "valid_count_6x.tif")
+model_files <- file.path(run_dir, paste0(vapply(MODELS, `[[`, "", "out"), ".tif"))
+assembled <- c(pred_file, sub("\\.tif$", ".json", pred_file), count_file, model_files, sub("\\.tif$", ".json", model_files))
+chunk_bands <- c(PRED_NAMES, "n_valid")
+
+params <- list(fact = FACT, min_valid = MIN_VALID, window = as.list(win), chunk_rows = CHUNK_ROWS,
+               ortho = ortho_info$real_path, ortho_bytes = ortho_info$bytes, ortho_md5 = ortho_info$md5,
+               ortho_grid = list(nrow = ortho_info$nrow, ncol = ortho_info$ncol, res = ortho_info$res,
+                                 extent = ortho_info$extent, crs = ortho_info$crs, bands = ortho_info$bands),
+               chunk_bands = chunk_bands, predictor_code_md5 = predictor_code_md5)
+params_json <- fromJSON(toJSON(params, auto_unbox = TRUE, digits = NA))
+params_md5 <- md5_text(toJSON(params, auto_unbox = TRUE, digits = NA))
 pfile <- file.path(chunk_dir, "params.json")
+chunk_pattern <- "^pred_r\\d{5}.*\\.tif$|^all\\.vrt$"
+wipe <- function(why) {
+  say("FORCE=1: %s; deleting chunks in %s and the assembled rasters in %s", why, chunk_dir, run_dir)
+  f <- c(list.files(chunk_dir, pattern = chunk_pattern, full.names = TRUE), pfile, assembled[file.exists(assembled)])
+  ok <- file.remove(f[file.exists(f)])
+  if (!all(ok)) stop("could not delete: ", paste(f[file.exists(f)][!ok], collapse = ", "))
+}
 if (file.exists(pfile)) {
   old <- fromJSON(pfile)
-  if (!isTRUE(all.equal(old, fromJSON(toJSON(params, auto_unbox = TRUE, digits = NA)))))
-    stop("chunks in ", chunk_dir, " were made with different settings; move them away first")
-} else write_json(params, pfile, auto_unbox = TRUE, digits = NA, pretty = TRUE)
+  differ <- union(setdiff(names(params_json), names(old)), setdiff(names(old), names(params_json)))
+  differ <- c(differ, Filter(function(k) k %in% names(old) && !isTRUE(all.equal(old[[k]], params_json[[k]])), names(params_json)))
+  if (length(differ)) {
+    if (!FORCE) stop("chunks in ", chunk_dir, " were made with different settings, input or predictor code (",
+                     paste(unique(differ), collapse = ", "), "); rerun with FORCE=1 to rebuild them, or move them away")
+    wipe(paste("parameters differ:", paste(unique(differ), collapse = ", ")))
+  } else if (FORCE) wipe("rebuild requested")
+} else if (FORCE) wipe("rebuild requested")
+if (!file.exists(pfile)) write_json(params, pfile, auto_unbox = TRUE, digits = NA, pretty = TRUE)
 
 # ---- 2. predictors, one chunk of output rows per work unit
 starts <- seq(win["r0"], win["r0"] + win["nr"] - 1, by = CHUNK_ROWS)
 chunks <- data.frame(r0 = starts, nr = pmin(CHUNK_ROWS, win["r0"] + win["nr"] - starts))
-chunks$file <- file.path(chunk_dir, sprintf("pred_r%05d.tif", chunks$r0))
+chunks$file <- file.path(chunk_dir, sprintf("pred_r%05d_%s.tif", chunks$r0, substr(params_md5, 1, 10)))
+stray <- setdiff(list.files(chunk_dir, pattern = "^pred_r\\d{5}.*\\.tif$", full.names = TRUE), chunks$file)
+stray <- stray[!grepl("\\.tmp\\d+\\.tif$", stray)]
+if (length(stray)) stop(length(stray), " chunk files in ", chunk_dir, " do not belong to this run (e.g. ", basename(stray[1]),
+                        "); rerun with FORCE=1 or move them away")
+# a reused chunk must have this run's extent, size, CRS and band names
+chunk_problem <- function(i) {
+  r <- tryCatch(rast(chunks$file[i]), error = function(e) NULL)
+  if (is.null(r)) return("unreadable")
+  e <- cell_ext(win["c0"], chunks$r0[i], win["nc"], chunks$nr[i])
+  if (nrow(r) != chunks$nr[i] || ncol(r) != win["nc"]) return(sprintf("size %d x %d", nrow(r), ncol(r)))
+  if (max(abs(as.vector(ext(r)) - as.vector(e))) > rx / 100) return("extent differs")
+  if (!identical(names(r), chunk_bands)) return("band names differ")
+  if (!terra::same.crs(r, ortho)) return("CRS differs")
+  NA_character_
+}
+have <- which(file.exists(chunks$file))
+probs <- vapply(have, chunk_problem, "")
+if (any(!is.na(probs))) stop("existing chunks fail validation: ",
+                             paste(basename(chunks$file[have][!is.na(probs)]), probs[!is.na(probs)], sep = ": ", collapse = "; "),
+                             "; rerun with FORCE=1 to rebuild")
 todo <- which(!file.exists(chunks$file))
 say("%s mode: window c0=%d r0=%d, %d x %d cells; %d chunks, %d to do, %d cores, MIN_VALID=%d",
     MODE, win["c0"], win["r0"], win["nc"], win["nr"], nrow(chunks), length(todo), CORES, MIN_VALID)
@@ -129,7 +194,7 @@ do_chunk <- function(i) {
   values(r) <- p
   tmp <- sub("\\.tif$", sprintf(".tmp%d.tif", Sys.getpid()), ch$file)
   writeRaster(r, tmp, datatype = "FLT4S", gdal = GTIFF_OPT, overwrite = TRUE)
-  file.rename(tmp, ch$file)
+  if (!file.rename(tmp, ch$file)) stop("could not rename ", tmp, " to ", ch$file)
   sprintf("chunk r%05d (%d rows) %.1f s", ch$r0, ch$nr, as.numeric(difftime(Sys.time(), t0, units = "secs")))
 }
 
@@ -145,18 +210,30 @@ secs_pred <- as.numeric(difftime(Sys.time(), t_pred, units = "secs"))
 say("predictor chunks done in %.1f s", secs_pred)
 
 # ---- assemble predictors_6x.tif (20 bands) and valid_count_6x.tif
-pred_file  <- file.path(run_dir, "predictors_6x.tif")
-count_file <- file.path(run_dir, "valid_count_6x.tif")
-atomic_write <- function(r, f, ...) { tmp <- sub("\\.tif$", ".tmp.tif", f); writeRaster(r, tmp, overwrite = TRUE, ...); file.rename(tmp, f) }
-if (FORCE || !file.exists(pred_file) || !file.exists(count_file)) {
-  stopifnot(all(file.exists(chunks$file)))
+atomic_write <- function(r, f, ...) {
+  tmp <- sub("\\.tif$", ".tmp.tif", f); writeRaster(r, tmp, overwrite = TRUE, ...)
+  if (!file.rename(tmp, f)) stop("could not rename ", tmp, " to ", f)
+}
+stopifnot(all(file.exists(chunks$file)))
+chunk_md5 <- unname(tools::md5sum(chunks$file))
+pred_json <- sub("\\.tif$", ".json", pred_file)
+prev <- if (file.exists(pred_json)) tryCatch(fromJSON(pred_json), error = function(e) NULL) else NULL
+why <- if (FORCE) "FORCE=1" else if (!file.exists(pred_file) || !file.exists(count_file)) "missing" else
+  if (length(todo)) "chunks were (re)made" else if (is.null(prev$params_md5) || prev$params_md5 != params_md5) "made with other parameters" else
+  if (!identical(prev$chunk_md5, chunk_md5)) "chunks differ from those it was assembled from" else NA_character_
+rebuilt_predictors <- !is.na(why)
+if (rebuilt_predictors) {
+  # everything assembled from the old chunks goes first, so a failure cannot leave a stale pairing
+  old_files <- assembled[file.exists(assembled)]
+  if (length(old_files) && !all(file.remove(old_files))) stop("could not delete old assembled files in ", run_dir)
   v <- vrt(chunks$file, filename = file.path(chunk_dir, "all.vrt"), overwrite = TRUE)
   stopifnot(nrow(v) == win["nr"], ncol(v) == win["nc"])
-  names(v) <- c(PRED_NAMES, "n_valid")
+  names(v) <- chunk_bands
   atomic_write(v[[PRED_NAMES]], pred_file, datatype = "FLT4S", gdal = GTIFF_OPT, names = PRED_NAMES)
   atomic_write(v[["n_valid"]], count_file, datatype = "INT1U", gdal = c("COMPRESS=DEFLATE", "TILED=YES"), names = "n_valid")
-  say("wrote %s and %s", pred_file, count_file)
-} else say("%s exists; not rebuilt (FORCE=1 to rebuild)", pred_file)
+  say("wrote %s and %s (%s)", pred_file, count_file, why)
+} else say("%s is up to date with its chunks; not rebuilt", pred_file)
+pred_md5 <- unname(tools::md5sum(pred_file))
 
 # ---- provenance shared by the sidecars
 git <- function(...) tryCatch(system2("git", c(...), stdout = TRUE, stderr = FALSE), error = function(e) NA_character_, warning = function(w) NA_character_)
@@ -185,7 +262,10 @@ say("%d of %d cells have predictors", length(ok), nrow(X))
 for (nm in names(MODELS)) {
   spec <- MODELS[[nm]]
   out_file <- file.path(run_dir, paste0(spec$out, ".tif"))
-  if (!FORCE && file.exists(out_file)) { say("%s exists; not rebuilt", out_file); next }
+  side_file <- sub("\\.tif$", ".json", out_file)
+  prev_side <- if (file.exists(side_file)) tryCatch(fromJSON(side_file), error = function(e) NULL) else NULL
+  if (!FORCE && !rebuilt_predictors && file.exists(out_file) && identical(prev_side$predictors_md5, pred_md5) &&
+      identical(prev_side$model$md5, unname(tools::md5sum(spec$file)))) { say("%s is up to date; not rebuilt", out_file); next }
   m <- readRDS(spec$file)
   stopifnot(setequal(m$predictors, PRED_NAMES))
   f <- if (nm == "original") predict_original else predict_grouped
@@ -200,13 +280,16 @@ for (nm in names(MODELS)) {
                               lambda = lam, lambda_rule = if (nm == "original") "best_lambda (bootstrap one-SE-style rule)" else "lambda_min (grouped nested CV)",
                               predictor_order = rownames(m$glmnet$beta[[1]]),
                               standardisation = if (nm == "original") "bake(recipe): training-split means/SDs" else "scale(center, scale) stored in the model"),
-                 cells_predicted = length(ok),
+                 cells_predicted = length(ok), predictors_md5 = pred_md5,
                  row_sum_max_abs_error_before_float32 = max(abs(rowSums(P[ok, , drop = FALSE]) - 1))), prov)
   write_json(side, sub("\\.tif$", ".json", out_file), auto_unbox = TRUE, digits = NA, pretty = TRUE)
   say("wrote %s (lambda %.6g)", out_file, lam)
 }
-write_json(c(list(output = pred_file, bands = PRED_NAMES, extra_file = count_file,
-                  seconds_predictor_stage = secs_pred, cores = CORES, chunk_rows = CHUNK_ROWS), prov),
-           sub("\\.tif$", ".json", pred_file), auto_unbox = TRUE, digits = NA, pretty = TRUE)
+if (rebuilt_predictors)
+  write_json(c(list(output = pred_file, bands = PRED_NAMES, extra_file = count_file,
+                    seconds_predictor_stage = secs_pred, cores = CORES, chunk_rows = CHUNK_ROWS,
+                    params_md5 = params_md5, params = params, chunk_files = basename(chunks$file), chunk_md5 = chunk_md5,
+                    predictors_md5 = pred_md5), prov),
+             pred_json, auto_unbox = TRUE, digits = NA, pretty = TRUE)
 unlink(lock)
 say("done: %s", run_dir)

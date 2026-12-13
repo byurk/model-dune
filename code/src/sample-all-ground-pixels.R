@@ -3,12 +3,20 @@ library(tidyverse)
 library(tictoc)
 source("code/src/spatial-utils.R")
 
+# Settings (environment), added 2026-12-13 so the script can be tested on a subset without
+# touching clean_data/: QUADRATS (comma-separated numbers, default 34..83), OUT (default
+# clean_data/labeled_pixels.rds).
+QUADRATS <- if (Sys.getenv("QUADRATS") == "") seq(34, 83, 1) else as.integer(strsplit(Sys.getenv("QUADRATS"), ",")[[1]])
+OUT <- Sys.getenv("OUT", "clean_data/labeled_pixels.rds")
+stopifnot(!anyNA(QUADRATS), !anyDuplicated(QUADRATS))
+
 tic()
 
 ## Check to ensure each directory has all the layers the first directory has
 files <- list.files("raw_data/quadrats/quadrat34/", pattern = '.tif')
-directories <- sprintf("raw_data/quadrats/quadrat%02d/", seq(34, 83, 1))
+directories <- sprintf("raw_data/quadrats/quadrat%02d/", QUADRATS)
 
+# (2026-12-13: a mismatch or an empty file now stops the run instead of only printing.)
 for(directory in directories ){
   
   to_check <- list.files(directory, pattern = ".tif")
@@ -17,17 +25,19 @@ for(directory in directories ){
     print(directory)
     print(setdiff(files, to_check))
     print(setdiff(to_check, files))
+    stop("layer files differ from quadrat34 in ", directory)
   }
   
   for(file in list.files(directory, full.names = TRUE)){
     if(!file.size(file)){
       print(file)
+      stop("empty file ", file)
     }
   }
 }
 
 
-directories <- tibble(directory = sprintf("raw_data/quadrats/quadrat%02d/", seq(34, 83, 1))) 
+directories <- tibble(directory = sprintf("raw_data/quadrats/quadrat%02d/", QUADRATS)) 
 
 data <- directories |>
   mutate(image = map(directory, ~list.files(.x, pattern = '.tif'))) |>
@@ -40,15 +50,31 @@ data <- directories |>
   )) 
   
 
-
-args <- list(data$image_path, data$polygon_path, data$include_polygon_data)
-
-data$pixels <- args |> 
-  pmap(extract_polygon_pixels) 
+# Keyed extraction (2026-12-13, after review). Before, each layer was extracted separately, the
+# polygon ID and cell were dropped from every layer but rgb.tif, and the layers were bound side by
+# side by row position, so a permuted or shifted layer could not be detected. Now each photo's
+# layers are checked against the photo size in polygons.json and matched to rgb.tif on
+# (quadrat, polygon ID, cell) (extract_quadrat_layers() in spatial-utils.R); the key travels as
+# `.pid` through both binds below and is checked before it is dropped. Rows and columns come out
+# in the original order, so the saved table is unchanged (code/src/tests/test-keyed-joins.R).
+by_quadrat <- data |>
+  group_by(directory) |>
+  group_map(~ extract_quadrat_layers(.y$directory, .x$image, .x$polygon_path[1]), .keep = TRUE)
+names(by_quadrat) <- sort(unique(data$directory))
+data$pixels <- map2(data$directory, data$image, ~ by_quadrat[[.x]][[.y]])
+rm(by_quadrat)
 
 pixels <-  data |>
   group_by(image)  |>
   summarise(feature = list(bind_rows(pixels)))
+
+# every image's rows must carry the same keys in the same order before binding side by side
+pid <- pixels$feature[[1]]$.pid
+for (k in seq_along(pixels$feature)) {
+  if (!identical(pixels$feature[[k]]$.pid, pid)) stop("rows of ", pixels$image[k], " are not keyed like ", pixels$image[1])
+  pixels$feature[[k]]$.pid <- NULL
+}
+stopifnot(!anyDuplicated(pid), length(pid) == sum(map_int(pixels$feature, nrow)) / nrow(pixels))
  
 pixels <- bind_cols(pixels$feature) |>
   as_tibble() |>
@@ -76,6 +102,6 @@ labeled_pixels  <- pixels |>
 
 
 # Save Data
-saveRDS(labeled_pixels, 'clean_data/labeled_pixels.rds')
+saveRDS(labeled_pixels, OUT)
 toc()
 

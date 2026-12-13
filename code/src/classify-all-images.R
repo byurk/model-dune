@@ -13,6 +13,10 @@ if (!dir.exists(out_directory)) {
   dir.create(out_directory)
 }
 
+# Save what the class codes in the classified images mean (added 2026-12-13): classify_image()
+# writes the position of the predicted class among the model's outcome levels.
+write.csv(class_lookup_from_model(model), file.path(out_directory, "class_lookup.csv"), row.names = FALSE)
+
 # dir <- directories[1]
 # classify_image(dir, model_name, model)
 

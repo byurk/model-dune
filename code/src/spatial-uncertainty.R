@@ -71,9 +71,15 @@
 #          variogram.csv, variogram_directional.csv, variogram_summary.csv, variogram.png,
 #          spearman_bootstrap.csv, bootstrap_blocks.csv, spearman_bootstrap.png, checks.csv, run_info.json
 # Run from the project root on euler:  /opt/R/4.3.2/bin/Rscript code/src/spatial-uncertainty.R
+# Settings (environment, 2026-12-13): CV_DIR (default outputs/coverage_model_grouped) = the grouped
+# fit whose predictions are used; completeness is checked against the repeat counts saved with that
+# fit (cv_config.json, or for fits made before 2026-12-13 the repeats in its nested_cv_summary.csv),
+# not a typed number. SU_OUT redirects the outputs; SU_PART1_ONLY=1 stops after Part 1 (for tests).
 suppressPackageStartupMessages({library(terra); library(dplyr); library(readr); library(jsonlite)
   library(tidyr); library(ggplot2); library(patchwork); library(parallel)})
-out <- "outputs/cover_map/spatial_uncertainty"; dir.create(out, showWarnings = FALSE, recursive = TRUE)
+out <- Sys.getenv("SU_OUT", "outputs/cover_map/spatial_uncertainty"); dir.create(out, showWarnings = FALSE, recursive = TRUE)
+CV_DIR <- Sys.getenv("CV_DIR", "outputs/coverage_model_grouped")
+source("code/src/coverage-cv.R")                                   # read_cv_config(), check_cv_complete()
 SEED <- 20261211
 CORES <- as.integer(Sys.getenv("CORES", "6"))
 PAIRS <- 500000                     # kept pairs per lag (omnidirectional)
@@ -114,11 +120,15 @@ cat(sprintf("study area: %d cells, %.0f m2; site means dead %.3f live %.3f sand 
 # ---- Part 1: CV errors -----------------------------------------------------------------------------
 raw <- readRDS("clean_data/quad-data-xgb_model_final.rds")
 Yc <- as.matrix(raw[, c("dead", "grass", "sand")]); Yp <- Yc / rowSums(Yc)           # counts -> proportions
-clus <- read_csv("outputs/coverage_model_grouped/quadrat_clusters.csv", show_col_types = FALSE)
+clus <- read_csv(file.path(CV_DIR, "quadrat_clusters.csv"), show_col_types = FALSE)
 rows <- tibble(row = seq_len(nrow(raw)), quadrant_key = raw$quadrant_key,
                quadrat = as.integer(sub("_.*$", "", raw$quadrant_key))) %>% left_join(clus, by = "quadrat")
 stopifnot(nrow(rows) == 200, !anyNA(rows$cluster), n_distinct(rows$cluster) == 10, n_distinct(rows$quadrat) == 50)
-cv <- readRDS("outputs/coverage_model_grouped/nested_cv_predictions.rds")
+cv <- readRDS(file.path(CV_DIR, "nested_cv_predictions.rds"))
+cv_cfg <- read_cv_config(CV_DIR)
+check_cv_complete(cv, cv_cfg, n_rows = nrow(raw), folds = read_cv_folds(CV_DIR))
+cat(sprintf("CV predictions complete against %s: scheme A %d repeats, scheme B %d\n", cv_cfg$source,
+            cv_cfg$schemes$repeats[cv_cfg$schemes$scheme == "A"], cv_cfg$schemes$repeats[cv_cfg$schemes$scheme == "B"]))
 err_tab <- function(lab) {
   x <- cv %>% filter(substr(label, 1, 1) == lab) %>% left_join(rows, by = "row")
   stopifnot(max(abs(x$obs_dead - Yp[x$row, 1]), abs(x$obs_grass - Yp[x$row, 2]), abs(x$obs_sand - Yp[x$row, 3])) < 1e-12)
@@ -126,7 +136,8 @@ err_tab <- function(lab) {
                sq = err_dead^2 + err_live^2 + err_sand^2)
 }
 B <- err_tab("B"); A <- err_tab("A")
-stopifnot(nrow(B) == 200, n_distinct(A$rep) == 20, nrow(A) == 200 * 20)
+stopifnot(cv_cfg$schemes$repeats[cv_cfg$schemes$scheme == "B"] == 1, nrow(B) == nrow(raw),
+          n_distinct(A$rep) == cv_cfg$schemes$repeats[cv_cfg$schemes$scheme == "A"], nrow(A) == nrow(raw) * n_distinct(A$rep))
 # each held-out fold of scheme B is exactly one spatial block
 fb <- distinct(B, fold, cluster); stopifnot(nrow(fb) == 10, !anyDuplicated(fb$fold), !anyDuplicated(fb$cluster))
 rmse_pooled <- sqrt(mean(B$sq)); rmse_blocks <- sqrt(mean(tapply(B$sq, B$fold, mean)))
@@ -188,6 +199,12 @@ p_err <- ggplot() + geom_hline(yintercept = 0, colour = "grey60") +
   scale_size_area(max_size = 3.5, breaks = c(2, 5, 10), name = "Quadrats in block") +
   labs(x = NULL, y = "Mean error, predicted - observed proportion") + theme(legend.position = "bottom")
 ggsave(file.path(out, "cv_errors.png"), p_err, width = 6.5, height = 3.6, dpi = 300)
+
+if (Sys.getenv("SU_PART1_ONLY") == "1") {
+  cat("\n== Checks (Part 1 only) ==\n"); print(as.data.frame(checks), digits = 6)
+  write_csv(checks, file.path(out, "checks.csv"))
+  cat("SU_PART1_ONLY=1: stopping after Part 1\n"); quit(save = "no", status = 0)
+}
 
 # ---- Part 2: semivariograms -----------------------------------------------------------------------
 # terra numbers cells row by row from the top-left; row increases southwards
@@ -362,7 +379,8 @@ write_json(list(script = "code/src/spatial-uncertainty.R", model_dune_commit = s
                 script_tracked = length(system2("git", c("ls-files", "code/src/spatial-uncertainty.R"), stdout = TRUE)) > 0,
                 mask_provenance = fromJSON("outputs/cover_map/final_mask_reason.json"),
                 study_area_m2 = area_m2, study_area_cells = length(kept_idx), cell_m2 = cell, seed = SEED,
-                part1 = list(source = "outputs/coverage_model_grouped/nested_cv_predictions.rds, schemes B (blocks) and A (quadrats), lambda_min",
+                part1 = list(source = paste0(file.path(CV_DIR, "nested_cv_predictions.rds"), ", schemes B (blocks) and A (quadrats), lambda_min"),
+                             cv_config_source = cv_cfg$source, cv_repeats = setNames(as.list(cv_cfg$schemes$repeats), cv_cfg$schemes$scheme),
                              error = "predicted - observed proportion", rmse_block_pooled = rmse_pooled, rmse_block_equal = rmse_blocks,
                              intervals = "systematic: t(9) * SD/sqrt(10); one block: t(9) * SD * sqrt(1 + 1/10)"),
                 part2 = list(method = "direct random pair sampling, gstat not installed", pairs_per_lag = PAIRS, pairs_per_lag_directional = PAIRS_DIR,

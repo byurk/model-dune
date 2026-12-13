@@ -196,34 +196,156 @@ label_me_points_json_to_sf <- function(json_path){
 }
 
 
-extract_polygon_pixels <- function(image_path, polygon, include_polygon_info = TRUE , extent = c(0, 4032, 0, 3024)) {
-  
+# Width and height (pixels) that a labelme file says its photo has.
+json_image_size <- function(json_path) {
+  j <- read_json(json_path, simplifyVector = TRUE)
+  c(width = as.integer(j$imageWidth), height = as.integer(j$imageHeight))
+}
+
+# Stop unless a photo raster has the stated pixel size and terra's default pixel-unit extent
+# 0..width x 0..height. The labelme polygons are in pixel units with y flipped by the JSON's
+# imageHeight (polygon_from_matrix), so they land on the right pixels only under these conditions.
+# (Safeguard added 2026-12-13 after review; terra::extract() has no `extent` argument, so the
+# old extent = c(0, 4032, 0, 3024) was silently ignored.)
+check_photo_geometry <- function(image, width, height, what = "") {
+  ok <- terra::ncol(image) == width && terra::nrow(image) == height &&
+    isTRUE(all.equal(unname(as.vector(terra::ext(image))), c(0, width, 0, height)))
+  if (!ok) stop(sprintf("photo geometry %s: raster is %d x %d with extent %s, expected %d x %d with extent 0,%d,0,%d",
+                        what, terra::ncol(image), terra::nrow(image), paste(as.vector(terra::ext(image)), collapse = ","),
+                        width, height, width, height))
+  invisible(TRUE)
+}
+
+# keep_keys = TRUE (added 2026-12-13) keeps the polygon ID and the cell number in the output of
+# every layer, so that layers can be matched on (photo, polygon ID, cell) instead of by row
+# position. The default FALSE gives the original columns.
+extract_polygon_pixels <- function(image_path, polygon, include_polygon_info = TRUE , extent = c(0, 4032, 0, 3024),
+                                   keep_keys = FALSE) {
+
   image <- terra::rast(image_path)
-  
+
   quadrat_number <- gsub("\\D", "", image_path)
-  
+
   if(is.character(polygon)) {
+    wh <- json_image_size(polygon)
+    check_photo_geometry(image, wh[["width"]], wh[["height"]], image_path)
     polygon <- label_me_json_to_sf(polygon)
+  } else {
+    check_photo_geometry(image, extent[2] - extent[1], extent[4] - extent[3], image_path)
   }
-  
+
   poly_info <- polygon |>
     st_drop_geometry() |>
     mutate(ID = row_number()) |>
     mutate(key = paste0(quadrat_number,"_", ID))
-  
-  pixels <- terra::extract(image, polygon, cells = TRUE, extent = extent) 
-  
+
+  pixels <- terra::extract(image, polygon, cells = TRUE)
+
+  drop_cols <- if (include_polygon_info) c('ID', 'imagePath') else c('ID', 'cell')
+  if (keep_keys) drop_cols <- setdiff(drop_cols, c('ID', 'cell'))
   if(include_polygon_info){
     pixels <- pixels |>
       left_join(poly_info, by = "ID") |>
-      (\(x) x[, !colnames(x) %in% c('ID', 'imagePath'), drop = FALSE])() |>
+      (\(x) x[, !colnames(x) %in% drop_cols, drop = FALSE])() |>
       as_tibble()
   } else {
     pixels <- pixels |>
-      (\(x) x[, !colnames(x) %in% c('ID', 'cell'), drop = FALSE])()
+      (\(x) x[, !colnames(x) %in% drop_cols, drop = FALSE])()
   }
-  
+
   return(pixels)
+}
+
+# Extract every layer of one quadrat photo and line the layers up on (polygon ID, cell), with the
+# reference layer's (rgb.tif) row order. Returns a named list, one table per image, each with the
+# original columns plus a numeric key `.pid` for (quadrat, polygon ID, cell); the reference table also carries
+# the polygon columns (label, key, cell, area). Stops if any layer's photo geometry, polygon set or
+# cell set differs from the reference. (Safeguard added 2026-12-13 after review.)
+extract_quadrat_layers <- function(directory, images, polygon_path, reference = "rgb.tif") {
+  stopifnot(reference %in% images, !anyDuplicated(images),
+            normalizePath(dirname(polygon_path)) == normalizePath(directory))   # polygons from the same photo
+  quadrat_number <- gsub("\\D", "", basename(normalizePath(directory)))
+  tabs <- lapply(images, function(im) {
+    extract_polygon_pixels(paste0(directory, im), polygon_path, include_polygon_info = (im == reference), keep_keys = TRUE)
+  })
+  names(tabs) <- images
+  align_layer_tables(tabs, reference, quadrat_number)
+}
+
+# The matching step on its own (also used by the shuffle test). `tabs`: named list of extract
+# tables, each with ID and cell. Each non-reference table is reordered to the reference's
+# (ID, cell) order; any missing, extra or duplicated key stops the run.
+align_layer_tables <- function(tabs, reference, quadrat_number) {
+  ref <- tabs[[reference]]
+  # numeric key (quadrat * 1000 + polygon ID) * 1e8 + cell: exact in a double, cheaper than strings
+  pid_of <- function(t) {
+    stopifnot(all(c("ID", "cell") %in% colnames(t)), all(t$ID < 1000), all(t$cell < 1e8))
+    (as.numeric(quadrat_number) * 1000 + t$ID) * 1e8 + t$cell
+  }
+  ref_pid <- pid_of(ref)
+  if (anyDuplicated(ref_pid)) stop("quadrat ", quadrat_number, ": duplicated (polygon ID, cell) in ", reference)
+  out <- lapply(names(tabs), function(im) {
+    t <- tabs[[im]]
+    pid <- pid_of(t)
+    if (anyDuplicated(pid)) stop("quadrat ", quadrat_number, ": duplicated (polygon ID, cell) in ", im)
+    j <- match(ref_pid, pid)
+    if (anyNA(j) || length(pid) != length(ref_pid))
+      stop(sprintf("quadrat %s: layer %s does not cover the same (polygon ID, cell) keys as %s: %d missing, %d extra",
+                   quadrat_number, im, reference, sum(is.na(j)), length(setdiff(pid, ref_pid))))
+    t <- t[j, , drop = FALSE]
+    keep <- if (im == reference) setdiff(colnames(t), "ID") else setdiff(colnames(t), c("ID", "cell"))
+    t <- t[, keep, drop = FALSE]
+    t$.pid <- ref_pid
+    rownames(t) <- NULL
+    t
+  })
+  names(out) <- names(tabs)
+  out
+}
+
+# Class codes in the classified photos: classify_image() writes as.numeric(.pred_class), i.e. the
+# position of the predicted class among the outcome factor's levels. This returns that lookup from
+# a fitted workflow, so the codes need not be assumed. (Added 2026-12-13.)
+class_lookup_from_model <- function(model) {
+  lev <- levels(hardhat::extract_mold(model)$blueprint$ptypes$outcomes[[1]])
+  stopifnot(length(lev) > 0)
+  tibble::tibble(code = seq_along(lev), class = lev)
+}
+
+# Short column names used in the training table for each classifier class.
+CLASS_COLUMNS <- c("dead vegetation" = "dead", "live vegetation" = "grass", "sand" = "sand")
+
+# Check that the four quarters of each quadrat are distinct, valid, non-overlapping and tile the
+# whole quadrat. `quads`: data frame with columns quadrat, quadrant and an sfc/list of polygons in
+# column `geom`; `totals`: named list (by quadrat) of the whole-quadrat polygons, or NULL to use the
+# union of the four. The fourth corner (iii) is inferred in create_quadrant_polygon(), so this is a
+# check that the inferred figure is consistent, not that the corner is right. (Added 2026-12-13.)
+check_quadrants <- function(quadrat, quadrant, geom, totals = NULL, what = "") {
+  geom <- sf::st_sfc(geom)
+  d <- tibble::tibble(quadrat = quadrat, quadrant = quadrant, i = seq_along(quadrat))
+  per <- dplyr::count(d, quadrat)
+  if (any(per$n != 4)) stop(what, ": quadrats without exactly four quarters: ", paste(per$quadrat[per$n != 4], collapse = ", "))
+  dq <- dplyr::count(d, quadrat, quadrant)
+  if (any(dq$n != 1) || !all(dplyr::summarise(dplyr::group_by(d, quadrat), ok = setequal(quadrant, c("zero", "one", "two", "three")))$ok))
+    stop(what, ": quarter labels are not zero/one/two/three once each in every quadrat")
+  if (!all(sf::st_is_valid(geom))) stop(what, ": invalid quarter polygons")
+  a <- as.numeric(sf::st_area(geom))
+  if (any(!(a > 0))) stop(what, ": quarter polygons with zero area")
+  for (q in unique(quadrat)) {
+    ii <- d$i[d$quadrat == q]
+    g <- geom[ii]
+    tot_area <- if (is.null(totals)) as.numeric(sf::st_area(sf::st_union(g))) else as.numeric(sf::st_area(sf::st_sfc(totals[[q]])))
+    ov <- 0
+    for (x in 1:3) for (y in (x + 1):4) {
+      it <- sf::st_intersection(g[x], g[y])
+      if (length(it)) ov <- ov + sum(as.numeric(sf::st_area(it)))
+    }
+    # tolerance 1e-6 of the quadrat's area: shoelace areas at UTM coordinates (~5e6 m) carry relative
+    # rounding of about 1e-9 for a 0.3 m2 quadrat
+    if (ov > 1e-6 * tot_area) stop(what, ": quarters of quadrat ", q, " overlap (area ", signif(ov, 3), ")")
+    if (abs(sum(a[ii]) - tot_area) > 1e-6 * tot_area) stop(what, ": quarters of quadrat ", q, " do not tile the quadrat")
+  }
+  invisible(TRUE)
 }
 
 
