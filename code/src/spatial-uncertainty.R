@@ -104,10 +104,9 @@ area_m2 <- length(kept_idx) * cell; area_ha <- area_m2 / 1e4
 site_mean <- colMeans(Z[kept_idx, ])
 share_oor <- mean(values(nout_r)[kept_idx, 1] >= 1); rm(nout_r)
 sc <- read_csv("outputs/cover_map/complex_scale/site_cover.csv", show_col_types = FALSE) %>% filter(model == "alternative (chosen)")
-check("study-area cells", 2906779, length(kept_idx), 0)
-check("study-area m2", 314702, area_m2, 1)
 for (k in classes) check(paste("site mean", k, "(vs complex_scale/site_cover.csv)"), sc$mean_proportion[sc$class == k], site_mean[[k]], 1e-9)
 fm <- read_csv("outputs/cover_map/final_mask/cover_by_mask_reason.csv", show_col_types = FALSE) %>% filter(reason == "0 kept")
+check("study-area m2 (vs final_mask table)", fm$area_m2, area_m2, 1)
 check("share of study area with >= 1 predictor out of range (vs final_mask table)", fm$share_out_of_range, share_oor, 1e-9)
 cat(sprintf("study area: %d cells, %.0f m2; site means dead %.3f live %.3f sand %.3f; out of range %.3f\n",
             length(kept_idx), area_m2, site_mean[1], site_mean[2], site_mean[3], share_oor))
