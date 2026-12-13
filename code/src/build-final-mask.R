@@ -11,7 +11,8 @@
 #      25 m2 or more that the alternative model calls more than 75.1% live, the most live training quadrat.
 #   7  predicted more than 90% live (alternative model) where the lidar canopy, as gridded, is 1 m or taller,
 #      unless the cell is in a piece Brian marked "grass" in any layer (bushes too small for the candidates).
-#      Only clusters of 5 m2 or more count: such cells not already masked by rules 1 to 6 are grouped when
+#      Only clusters of 5 m2 or more count: such cells not already masked by rules 1 to 6 and not inside
+#      a polygon Brian drew (rule 8) are grouped when
 #      they lie within 6 m of each other (3 m buffers that touch), and a group is masked if its cells total
 #      5 m2 or more. Brian looked at contact sheets of all 48 such clusters inside his boundary on 12-13 and
 #      chose this limit; the scattered single cells it drops were mostly open grass beside a crown.
@@ -71,7 +72,7 @@ cg <- values(rast("outputs/cover_map/cover_grouped.tif")); co <- values(rast("ou
 marked_grass <- inside(patch[patch$v == "grass", ]) | inside(small[small$v == "grass", ]) | inside(lush[lush$v == "grass", ])
 h_grid <- values(resample(chm, tmpl, method = "near"))[, 1]
 bush_cell <- !is.na(cg[, 2]) & cg[, 2] > BUSH_LIVE & h_grid >= BUSH_HEIGHT_M & !marked_grass
-cand <- bush_cell & has & !(in_hand | in_big | in_small | in_water | tall | in_lush)
+cand <- bush_cell & has & !(in_hand | in_big | in_small | in_water | tall | in_lush | in_drawn)
 cl <- disagg(aggregate(buffer(as.polygons(patches(setValues(tmpl, ifelse(cand, 1, NA)), directions = 8)), BUSH_JOIN_M)))
 cl$id <- seq_len(nrow(cl))
 cl_id <- values(rasterize(cl, tmpl, field = "id"))[, 1]
@@ -116,7 +117,7 @@ write_json(list(output = "outputs/cover_map/final_mask_reason.tif", codes = labs
                 rule = "cell centre; first rule that applies; blank verdict counts as not grass",
                 grass_mask_commit = sha(gm), grass_mask_uncommitted = dirty(gm),
                 model_dune_commit = sha("."), model_dune_uncommitted = dirty("."),
-                kept_m2 = sum(d$reason == 0) * cell, date = format(Sys.time()), host = Sys.info()[["nodename"]]),
+                kept_m2 = sum(d$reason == 0) * cell, md5 = unname(tools::md5sum("outputs/cover_map/final_mask_reason.tif")), date = format(Sys.time()), host = Sys.info()[["nodename"]]),
            "outputs/cover_map/final_mask_reason.json", auto_unbox = TRUE, pretty = TRUE)
 
 png(file.path(out, "final_mask.png"), width = 1500, height = 1300, res = 150)
